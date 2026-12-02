@@ -21,7 +21,9 @@
 //     tick; f's Mahalanobis distance per error dim; f's energy trend and change since the reply to
 //     v; oscillation and change (per dim) of v's incoming message; ticks between v's last messages
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <random>
@@ -62,7 +64,10 @@ namespace gsolver {
 
   inline const std::vector<std::string> kFactorInputNamesV4 = {
     "f_log1p_reply_staleness", "f_log_news",          "f_target_sent",       "f_log_mahalanobis", "f_energy_trend",
-    "f_log_energy_since_reply", "f_incoming_oscillation", "f_log_incoming_change", "f_log1p_incoming_gap"};
+    "f_log_energy_since_reply", "f_incoming_oscillation", "f_log_incoming_change", "f_log1p_incoming_gap",
+    // the news for v against its usual size on this edge (log ratio to an exponential average over
+    // ~10 ticks): unit-free, like v_log_moved_vs_history
+    "f_log_news_vs_history"};
 
   // Variable rule: send head (probability; inactive: send with fixed_send) and incoming damping head
   struct VariableRule {
@@ -93,6 +98,10 @@ namespace gsolver {
         auto& v = graph_.variable_nodes_[i];
         for (size_t j = 0; j < v->numberOfEdges(); ++j) {
           const size_t f = factor_index.at(v->getEdgeAt(j)->factor_id_);
+          if (factor_min_var_.size() < graph_.factor_nodes_.size()) {
+            factor_min_var_.assign(graph_.factor_nodes_.size(), graph_.variable_nodes_.size());
+          }
+          factor_min_var_[f] = std::min(factor_min_var_[f], i);
           edge_factor_[i].push_back(f);
           factor_edges_[f].push_back(v->getEdgeAt(j));
           factor_edge_rows_.resize(graph_.factor_nodes_.size());
@@ -118,13 +127,31 @@ namespace gsolver {
       f_energy_prev_.assign(nf, -1.0);
       f_reply_tick_.assign(nf, {});
       f_energy_reply_.assign(nf, {});
+      f_news_ema_.assign(nf, {});
+      f_replied_.assign(nf, {});
       for (size_t f = 0; f < nf; ++f) {
+        f_replied_[f].assign(factor_edges_[f].size(), 0);
         f_reply_tick_[f].assign(factor_edges_[f].size(), 0);
         f_energy_reply_[f].assign(factor_edges_[f].size(), -1.0);
+        f_news_ema_[f].assign(factor_edges_[f].size(), -1.0);
         for (auto& e : factor_edges_[f]) {
           e->ruleResetFactorSide(factor_edges_[f].size());
         }
       }
+    }
+
+    // Factor replies decided by a baseline instead of the reply head (setFactorRule):
+    //   mode 0: the reply head if active, else every pending reply (default)
+    //   mode 1: send-on-delta: reply when the news for the variable (how far the factor's other
+    //           incoming messages moved since the last reply to it, per dimension in their own
+    //           precision) reaches tau, after k ticks without a reply, or if it never replied
+    //   mode 2: residual: the pending replies ranked by that news (never-replied first, ties at
+    //           random), the top fraction of each queue sent; one queue (block = parts = 0), queues of
+    //           `block` consecutive variables, or `parts` equal shares of them; a factor's replies sit in
+    //           the queue of its lowest-index variable. The priority is the residual estimate of
+    //           residual BP with lookahead zero (Sutton and McCallum 2007): the incoming changes.
+    void setReplyPolicy(int mode, double tau, long k, double fraction, long block, long parts) {
+      reply_mode_ = mode, reply_tau_ = tau, reply_k_ = k, reply_fraction_ = fraction, reply_block_ = block, reply_parts_ = parts;
     }
 
     size_t numberOfEdges() const {
@@ -308,7 +335,7 @@ namespace gsolver {
         v->sendMessages(masks[i]);
         v->markMessagesProcessed();
       }
-      if (frule_.active() || record_factor_features_) {
+      if (frule_.active() || record_factor_features_ || reply_mode_ != 0) {
         counts.factor_to_variable += factorStage();
       } else {
         for (auto& f : graph_.factor_nodes_) {
@@ -378,6 +405,9 @@ namespace gsolver {
       last_factor_features_.resize(rows, kFactorInputNamesV4.size());
       std::uniform_real_distribution<double> unit(0.0, 1.0);
       size_t replies = 0, row0 = 0;
+      std::vector<Candidate> candidates;
+      std::vector<std::vector<char>> stage_pending(graph_.factor_nodes_.size());
+      std::vector<double> stage_energy(graph_.factor_nodes_.size(), 0.0);
       for (size_t f = 0; f < graph_.factor_nodes_.size(); ++f) {
         auto& factor   = graph_.factor_nodes_[f];
         auto& fe       = factor_edges_[f];
@@ -424,26 +454,85 @@ namespace gsolver {
           const double E_reply = f_energy_reply_[f][p] < 0 ? E : f_energy_reply_[f][p];
           X(row0 + p, 0) = std::log1p(static_cast<double>(ticks_ - f_reply_tick_[f][p]));
           X(row0 + p, 1) = std::log(news + kSigmaFloor);
+          {
+            constexpr double kNewsRate = 0.1;
+            double& ema    = f_news_ema_[f][p];
+            const double h = ema < 0 ? news : ema;
+            X(row0 + p, 9) = std::log((news + kSigmaFloor) / (h + kSigmaFloor));
+            ema            = (1 - kNewsRate) * h + kNewsRate * news;
+          }
           X(row0 + p, 3) = std::log(std::sqrt(std::max(2.0 * E / d_err, 0.0)) + kSigmaFloor);
           X(row0 + p, 4) = std::clamp(std::log((E + kEps) / (E_prev + kEps)), -5.0, 5.0);
           X(row0 + p, 5) = std::log((E + kEps) / (E_reply + kEps));
-          fe[p]->reply_selected_ =
-            frule_.reply.active ? (unit(rng_) < frule_.reply(X.row(row0 + p).transpose()) ? 1 : 0) : 1;
-        }
-        replies += factor->sendRepliesIfPending();
-        for (size_t p = 0; p < k; ++p) {
-          if (pending[p] && fe[p]->reply_selected_) {
-            f_reply_tick_[f][p]   = ticks_;
-            f_energy_reply_[f][p] = E;
-            for (size_t q = 0; q < k; ++q) {
-              fe[q]->ruleSnapNews(p);
+          if (reply_mode_ == 1) {
+            fe[p]->reply_selected_ = (!f_replied_[f][p] || news >= reply_tau_ ||
+                                      (reply_k_ > 0 && ticks_ - f_reply_tick_[f][p] >= reply_k_)) ? 1 : 0;
+          } else if (reply_mode_ == 2) {
+            fe[p]->reply_selected_ = 0; // decided below, once every factor's candidates are known
+            if (pending[p]) {
+              const size_t v = factor_min_var_[f], n = graph_.variable_nodes_.size();
+              const size_t queue = reply_block_ > 0 ? v / static_cast<size_t>(reply_block_)
+                                 : reply_parts_ > 0 ? v * static_cast<size_t>(reply_parts_) / std::max<size_t>(n, 1) : 0;
+              candidates.push_back({queue, f_replied_[f][p] ? news : std::numeric_limits<double>::infinity(), unit(rng_), f, p});
             }
+          } else {
+            fe[p]->reply_selected_ =
+              frule_.reply.active ? (unit(rng_) < frule_.reply(X.row(row0 + p).transpose()) ? 1 : 0) : 1;
           }
+        }
+        stage_pending[f] = pending;
+        stage_energy[f]  = E;
+        if (reply_mode_ != 2) {
+          replies += sendAndRecord(f, stage_pending[f], E);
         }
         f_energy_prev_[f] = E;
         row0 += k;
       }
+      if (reply_mode_ == 2) {
+        // residual queues: the top fraction of each queue's pending replies
+        std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+          if (a.queue != b.queue) return a.queue < b.queue;
+          if (a.priority != b.priority) return a.priority > b.priority;
+          return a.tie < b.tie;
+        });
+        for (size_t c0 = 0; c0 < candidates.size();) {
+          size_t c1 = c0;
+          while (c1 < candidates.size() && candidates[c1].queue == candidates[c0].queue) ++c1;
+          const size_t budget = std::max<size_t>(1, static_cast<size_t>(std::lround(reply_fraction_ * (c1 - c0))));
+          for (size_t c = c0; c < std::min(c1, c0 + budget); ++c) {
+            factor_edges_[candidates[c].f][candidates[c].p]->reply_selected_ = 1;
+          }
+          c0 = c1;
+        }
+        for (size_t f = 0; f < graph_.factor_nodes_.size(); ++f) {
+          replies += sendAndRecord(f, stage_pending[f], stage_energy[f]);
+        }
+      }
       return replies;
+    }
+
+    struct Candidate {
+      size_t queue;
+      double priority, tie;
+      size_t f, p;
+    };
+
+    // Sends factor f's selected pending replies and records them (reply tick, energy, news reference)
+    size_t sendAndRecord(size_t f, const std::vector<char>& pending, double E) {
+      auto& fe       = factor_edges_[f];
+      const size_t k = fe.size();
+      const size_t sent = graph_.factor_nodes_[f]->sendRepliesIfPending();
+      for (size_t p = 0; p < k; ++p) {
+        if (pending[p] && fe[p]->reply_selected_) {
+          f_reply_tick_[f][p]   = ticks_;
+          f_energy_reply_[f][p] = E;
+          f_replied_[f][p]      = 1;
+          for (size_t q = 0; q < k; ++q) {
+            fe[q]->ruleSnapNews(p);
+          }
+        }
+      }
+      return sent;
     }
 
     // Ticks between the variable's last two messages on factor f's edge p (from the variable side)
@@ -477,6 +566,12 @@ namespace gsolver {
     std::vector<double> f_energy_prev_;
     std::vector<std::vector<long>> f_reply_tick_;
     std::vector<std::vector<double>> f_energy_reply_;
+    std::vector<std::vector<double>> f_news_ema_; // exponential average of the news per factor edge
+    std::vector<std::vector<char>> f_replied_;     // replied at least once on the edge
+    std::vector<size_t> factor_min_var_;           // lowest variable index of each factor (queues)
+    int reply_mode_ = 0;
+    double reply_tau_ = 0.0, reply_fraction_ = 1.0;
+    long reply_k_ = 0, reply_block_ = 0, reply_parts_ = 0;
   };
 
 } // namespace gsolver

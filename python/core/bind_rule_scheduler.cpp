@@ -124,6 +124,9 @@ namespace gsolver {
         .def_rw("record_factor_features", &G::record_factor_features_)
         .def_prop_ro("ticks", &G::ticks)
         .def_prop_ro("num_edges", &G::numberOfEdges)
+        .def("set_reply_policy", &G::setReplyPolicy, nb::arg("mode"), nb::arg("tau") = 0.0, nb::arg("k") = 0, nb::arg("fraction") = 1.0,
+             nb::arg("block") = 0, nb::arg("parts") = 0,
+             "Factor replies by a baseline: 0 reply head / all, 1 send-on-delta on the news, 2 residual queues (lookahead zero)")
         .def("set_edge_weights", &G::setEdgeWeights, nb::arg("weights"),
              "Per-edge message costs, one per (variable, edge) row; [] = 1 each")
         .def("set_active_edges", &G::setActiveEdges, nb::arg("active"),
