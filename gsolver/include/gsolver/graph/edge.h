@@ -170,6 +170,7 @@ namespace gsolver {
     void readIncomingPayload(const double* payload) override {
       MessageType& message = incoming();
       message.mu_          = VariableType::decode(payload);
+      message.processed_   = false; // a message from the radio is new to the receiving node
       const double* lambda = payload + VariableType::EncodedSize;
       for (int r = 0; r < LieDim; ++r) {
         for (int c = r; c < LieDim; ++c) {

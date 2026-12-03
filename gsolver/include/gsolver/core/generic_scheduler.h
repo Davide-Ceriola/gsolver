@@ -150,8 +150,18 @@ namespace gsolver {
     //           `block` consecutive variables, or `parts` equal shares of them; a factor's replies sit in
     //           the queue of its lowest-index variable. The priority is the residual estimate of
     //           residual BP with lookahead zero (Sutton and McCallum 2007): the incoming changes.
+    //   mode 3: send-on-delta with a silence hazard: reply when the news reaches tau or if it never
+    //           replied, otherwise with probability sigmoid(a + b log(1 + ticks since the last reply)),
+    //           so a silent edge is eventually refreshed (a, b: setReplySilenceHazard).
+    //   mode 4: reply on arrival: reply to a variable when a new message arrived this tick from any of
+    //           the factor's OTHER variables (changed or not), or if it never replied; a unary factor
+    //           replies when its own variable's message arrives.
     void setReplyPolicy(int mode, double tau, long k, double fraction, long block, long parts) {
       reply_mode_ = mode, reply_tau_ = tau, reply_k_ = k, reply_fraction_ = fraction, reply_block_ = block, reply_parts_ = parts;
+    }
+
+    void setReplySilenceHazard(double a, double b) {
+      reply_hazard_a_ = a, reply_hazard_b_ = b;
     }
 
     size_t numberOfEdges() const {
@@ -467,6 +477,15 @@ namespace gsolver {
           if (reply_mode_ == 1) {
             fe[p]->reply_selected_ = (!f_replied_[f][p] || news >= reply_tau_ ||
                                       (reply_k_ > 0 && ticks_ - f_reply_tick_[f][p] >= reply_k_)) ? 1 : 0;
+          } else if (reply_mode_ == 4) {
+            bool other_fresh = false;
+            for (size_t q = 0; q < k; ++q) {
+              other_fresh |= (q != p || k == 1) && fresh[q];
+            }
+            fe[p]->reply_selected_ = (!f_replied_[f][p] || other_fresh) ? 1 : 0;
+          } else if (reply_mode_ == 3) {
+            const double z = reply_hazard_a_ + reply_hazard_b_ * X(row0 + p, 0);
+            fe[p]->reply_selected_ = (!f_replied_[f][p] || news >= reply_tau_ || unit(rng_) < 1.0 / (1.0 + std::exp(-z))) ? 1 : 0;
           } else if (reply_mode_ == 2) {
             fe[p]->reply_selected_ = 0; // decided below, once every factor's candidates are known
             if (pending[p]) {
@@ -572,6 +591,7 @@ namespace gsolver {
     int reply_mode_ = 0;
     double reply_tau_ = 0.0, reply_fraction_ = 1.0;
     long reply_k_ = 0, reply_block_ = 0, reply_parts_ = 0;
+    double reply_hazard_a_ = 0.0, reply_hazard_b_ = 0.0;
   };
 
 } // namespace gsolver
